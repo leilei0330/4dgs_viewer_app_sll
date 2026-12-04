@@ -95398,8 +95398,10 @@ class TghPlayer {
     paused = true;
     /** The scene.json's first camera preset, when the package carries one. */
     defaultPose;
-    /** The subject's centre in world space: the preset's look-at when present, else the
-     * mean of the rest positions. */
+    /** The subject's centre in world space: the centre of the capture rig (the mean of the
+     * camera presets) when the package carries a rig, else the mean of the rest positions.
+     * A preset's look-at is not used: the exporter places it one unit in front of its
+     * camera, which says where the camera points, not where the subject is. */
     subjectCenter;
     app;
     container;
@@ -95618,8 +95620,8 @@ const loadTgh = async (app, buffer, plyUrl, signal) => {
     }
     const animated = device.isWebGPU && tEnd > tStart;
     const player = new TghPlayer(app, entity, container, posTime, velDur, denom, tStart, tEnd, animated, timeName);
-    // the scene package's first camera preset becomes the initial/reset camera and the
-    // rotation pivot; without it the viewer frames the bounds and pivots on the mean
+    // the scene package's first camera preset becomes the initial/reset camera; without it
+    // the viewer frames the bounds. The subject is the rig's centre, else the splats' mean
     const preset = sceneJson?.camera_presets?.[0];
     if (preset) {
         player.defaultPose = {
@@ -95627,7 +95629,16 @@ const loadTgh = async (app, buffer, plyUrl, signal) => {
             target: preset.look_at,
             fov: (preset.fov * 180) / Math.PI
         };
-        player.subjectCenter = new Vec3(preset.look_at);
+    }
+    const presets = sceneJson?.camera_presets ?? [];
+    if (presets.length >= 3) {
+        const centre = new Vec3();
+        for (const p of presets) {
+            centre.x += p.position[0];
+            centre.y += p.position[1];
+            centre.z += p.position[2];
+        }
+        player.subjectCenter = centre.mulScalar(1 / presets.length);
     }
     else {
         const centre = new Vec3();
@@ -104027,6 +104038,8 @@ class ProgressTracker {
 }
 
 const DEG_TO_RAD = Math.PI / 180;
+// The distances and speeds below are for a scene at motion scale 1 (see `motion-scale.ts`);
+// `FlySource.scale` carries them to the loaded scene's units.
 /** Target-space radius to keep visible at the stopping distance */
 const STOP_VIEW_RADIUS = 0.75;
 /** Minimum standoff from the target */
@@ -104046,9 +104059,9 @@ const BLOCKED_DURATION$1 = 0.5;
 const toTarget = new Vec3();
 const forward$1 = new Vec3();
 const postTurnAngles = new Vec3();
-const getStopDistance = (fov) => {
+const getStopDistance = (fov, scale) => {
     const halfFov = math.clamp(fov, 15, 120) * DEG_TO_RAD * 0.5;
-    return math.clamp(STOP_VIEW_RADIUS / Math.tan(halfFov), MIN_STOP_DIST, MAX_STOP_DIST);
+    return math.clamp(STOP_VIEW_RADIUS / Math.tan(halfFov), MIN_STOP_DIST, MAX_STOP_DIST) * scale;
 };
 /**
  * Generates synthetic move/rotate input to auto-fly toward a target position.
@@ -104074,6 +104087,12 @@ class FlySource {
      * Maximum forward braking in meters per second squared.
      */
     moveDeceleration = 8;
+    /**
+     * The scene's fly motion scale (see `motion-scale.ts`): every distance, speed and
+     * acceleration of the flight is multiplied by it, so a flight crosses the same share of
+     * the scene and stops at the same framing whatever units the scene uses.
+     */
+    scale = 1;
     /**
      * Callback fired when an auto-flight completes or is cancelled.
      */
@@ -104137,10 +104156,11 @@ class FlySource {
         const cameraAngles = camera.angles;
         toTarget.sub2(target, cameraPosition);
         const dist = toTarget.length();
-        const stopDistance = getStopDistance(camera.fov);
+        const { scale } = this;
+        const stopDistance = getStopDistance(camera.fov, scale);
         const remainingDist = dist - stopDistance;
         const activeRemainingDist = Math.max(0, remainingDist);
-        if (activeRemainingDist <= ARRIVAL_EPSILON && this._speed <= ARRIVAL_SPEED) {
+        if (activeRemainingDist <= ARRIVAL_EPSILON * scale && this._speed <= ARRIVAL_SPEED * scale) {
             this.cancel();
             return;
         }
@@ -104165,14 +104185,14 @@ class FlySource {
         setCameraForward(postTurnAngles, forward$1);
         const alignment = math.clamp(forward$1.x * dirX + forward$1.y * dirY + forward$1.z * dirZ, 0, 1);
         const alignmentScale = smoothstep(0.05, 0.95, alignment);
-        const brakeSpeed = Math.sqrt(2 * this.moveDeceleration * activeRemainingDist);
+        const brakeSpeed = Math.sqrt(2 * this.moveDeceleration * scale * activeRemainingDist);
         const arrivalSpeed = activeRemainingDist * ARRIVAL_RATE;
-        const maxSpeed = Math.min(this.flySpeed * this._speedMul, brakeSpeed, arrivalSpeed);
+        const maxSpeed = Math.min(this.flySpeed * scale * this._speedMul, brakeSpeed, arrivalSpeed);
         if (maxSpeed > this._speed) {
-            this._speed = approach(this._speed, maxSpeed, this.moveAcceleration * alignmentScale * dt);
+            this._speed = approach(this._speed, maxSpeed, this.moveAcceleration * scale * alignmentScale * dt);
         }
         else {
-            this._speed = approach(this._speed, maxSpeed, this.moveDeceleration * dt);
+            this._speed = approach(this._speed, maxSpeed, this.moveDeceleration * scale * dt);
         }
         const arrivalMove = activeRemainingDist * (1 - Math.exp(-ARRIVAL_RATE * dt));
         const moveDist = Math.min(this._speed * dt, arrivalMove);
@@ -104181,7 +104201,7 @@ class FlySource {
         }
         // Only treat low progress as blocked once the camera is substantially
         // facing the target; otherwise a large turn-in-place would cancel early.
-        if (this._progress.update(dist, dt, BLOCKED_SPEED$1, BLOCKED_DURATION$1, alignment > 0.5 && this._speed > BLOCKED_SPEED$1)) {
+        if (this._progress.update(dist, dt, BLOCKED_SPEED$1 * scale, BLOCKED_DURATION$1, alignment > 0.5 && this._speed > BLOCKED_SPEED$1 * scale)) {
             this.cancel();
         }
     }
@@ -104899,6 +104919,9 @@ class CameraManager {
     // arrives late. It re-tests whether walk mode is allowed, which gates the walk toggle
     // and the mode the camera falls back to when an animation is interrupted.
     setCollision;
+    // Set the scene's fly motion scale (see `cameras/motion-scale.ts`), which click-to-fly
+    // shares with the input devices.
+    setMotionScale;
     // holds the camera state
     camera = new Camera();
     /**
@@ -105001,6 +105024,9 @@ class CameraManager {
             controllers.fly.collision = value;
             controllers.walk.collision = value;
             walkAllowed = isWalkAllowed(bbox, value);
+        };
+        this.setMotionScale = (scale) => {
+            flySource.scale = scale;
         };
         this.snap = () => {
             getController(state.cameraMode).onEnter(this.camera);
@@ -105236,6 +105262,43 @@ class CameraManager {
         });
     }
 }
+
+/**
+ * The viewing distance the fly-mode speed constants were tuned for. Every absolute fly
+ * translation (keys, wheel, pinch, sticks, the joystick and click-to-fly) is written for a
+ * scene viewed from this far away and scaled by `viewDistance / REFERENCE_VIEW_DISTANCE`
+ * for the scene actually loaded.
+ *
+ * Fly mode used to move in fixed world units while orbit mode moves relative to the subject,
+ * so the same key press crossed a different share of the scene in every scene, and in a
+ * subject-sized scene a short press carried the camera far past the subject. With the scale
+ * the base key speed is half the viewing distance per second, whatever units the scene uses.
+ */
+const REFERENCE_VIEW_DISTANCE = 8;
+/** Smallest scale accepted, so a degenerate scene cannot freeze the camera in place. */
+const MIN_MOTION_SCALE = 1e-3;
+const tmp = new Vec3();
+/**
+ * How far the scene is meant to be viewed from: the start camera's distance to the
+ * subject, falling back to the scene bound's radius when the camera starts on the subject.
+ *
+ * @param cameraPosition - The camera's start position.
+ * @param subject - The subject's centre in world space.
+ * @param bbox - The scene bounds.
+ * @returns The viewing distance in world units.
+ */
+const viewDistanceFor = (cameraPosition, subject, bbox) => {
+    const distance = tmp.sub2(subject, cameraPosition).length();
+    const radius = bbox.halfExtents.length();
+    return distance > radius * 0.05 && distance > 1e-6 ? distance : Math.max(radius, 1e-6);
+};
+/**
+ * The factor applied to fly-mode translation for a scene viewed from `viewDistance`.
+ *
+ * @param viewDistance - The scene's viewing distance, from `viewDistanceFor`.
+ * @returns The motion scale; 1 for a scene viewed from `REFERENCE_VIEW_DISTANCE`.
+ */
+const motionScaleFor = (viewDistance) => Math.max(viewDistance / REFERENCE_VIEW_DISTANCE, MIN_MOTION_SCALE);
 
 // Box-average downsample of a supersampled render. Each output texel averages the
 // `uRatio` x `uRatio` block of source texels it covers — true NxN supersampling, which
@@ -107171,6 +107234,11 @@ class PointerLockManager {
     _canvas = null;
     _keyboardMouse = null;
     _recentlyExitedCapture = false;
+    // True while a lock request with `unadjustedMovement` is unresolved. Its promise decides
+    // between falling back and reverting, so the error event it may also fire is left to it.
+    _requestPending = false;
+    // Set once the browser has refused `unadjustedMovement`; later requests go without it.
+    _unadjustedUnsupported = false;
     _onPointerLockChange = () => {
         const global = this._global;
         if (!global)
@@ -107190,9 +107258,13 @@ class PointerLockManager {
         }
     };
     _onPointerLockError = () => {
-        // Pointer lock request rejected (no user gesture, document hidden,
-        // etc). Revert state so we don't end up stuck in walk mode without
-        // mouse capture.
+        if (this._requestPending)
+            return;
+        this._revert();
+    };
+    // Pointer lock request rejected (no user gesture, document hidden, etc). Revert state so
+    // we don't end up stuck in walk mode without mouse capture.
+    _revert() {
         if (this._keyboardMouse) {
             this._keyboardMouse.source._pointerLock = false;
         }
@@ -107206,7 +107278,7 @@ class PointerLockManager {
         else if (state.cameraMode === 'walk') {
             events.fire('inputEvent', 'exitWalk');
         }
-    };
+    }
     _onCameraModeChanged = (value, prev) => {
         const state = this._global?.state;
         if (!state)
@@ -107254,8 +107326,41 @@ class PointerLockManager {
             this._keyboardMouse.source._pointerLock = true;
         }
         if (document.pointerLockElement !== this._canvas) {
-            this._canvas?.requestPointerLock();
+            this._requestLock();
         }
+    }
+    // Ask for raw mouse counts (`unadjustedMovement`). Without it Chrome reports the OS's
+    // accelerated cursor motion, which on Windows now and then hands one event a movementX of
+    // hundreds of pixels during a fast flick: the view snapped round and the subject vanished.
+    // Raw counts also skip pointer acceleration, so the same hand movement turns the view the
+    // same amount at any speed, and reversing it turns the view back. Browsers that refuse
+    // the option get a plain lock.
+    _requestLock() {
+        const canvas = this._canvas;
+        if (!canvas)
+            return;
+        if (this._unadjustedUnsupported) {
+            canvas.requestPointerLock()?.catch(() => {
+                // the pointerlockerror event reverts the state
+            });
+            return;
+        }
+        const request = canvas.requestPointerLock({ unadjustedMovement: true });
+        if (!request)
+            return;
+        this._requestPending = true;
+        request.then(() => {
+            this._requestPending = false;
+        }, (error) => {
+            this._requestPending = false;
+            if (error instanceof DOMException && error.name === 'NotSupportedError') {
+                this._unadjustedUnsupported = true;
+                this._requestLock();
+            }
+            else if (document.pointerLockElement !== canvas) {
+                this._revert();
+            }
+        });
     }
     _deactivate() {
         if (this._keyboardMouse) {
@@ -107317,7 +107422,7 @@ class GamepadDevice {
         // it drives
         if (!this._global?.state.inputEnabled)
             return;
-        const { dt, cameraComponent, isFly, isFirstPerson } = ctx;
+        const { dt, cameraComponent, isFly, isFirstPerson, motionScale } = ctx;
         const { leftStick, rightStick } = this._source.read();
         const orbitFactor = isFirstPerson ? cameraComponent.fov / 120 : 1;
         const { deltas } = frame;
@@ -107326,7 +107431,7 @@ class GamepadDevice {
         }
         const v = tmpV$3.set(0, 0, 0);
         stickMove.set(leftStick[0], 0, -leftStick[1]);
-        v.add(stickMove.mulScalar(this.moveSpeed * dt));
+        v.add(stickMove.mulScalar(this.moveSpeed * (isFly ? motionScale : 1) * dt));
         deltas.move.append([v.x, v.y, v.z]);
         v.set(0, 0, 0);
         stickRotate.set(rightStick[0], rightStick[1], 0);
@@ -107426,7 +107531,9 @@ class KeyboardMouseDevice {
         for (let i = 0; i < n; i++) {
             this._buttons[i] += button[i];
         }
-        const { isFly, isWalk, isFirstPerson, gamingControls, dt, distance, cameraComponent, mode, touchCount } = ctx;
+        const { isFly, isWalk, isFirstPerson, gamingControls, dt, distance, motionScale, cameraComponent, mode, touchCount } = ctx;
+        // fly translation is in scene units; walk stays metric and orbit zoom is relative
+        const flyScale = isFly ? motionScale : 1;
         const pan = this._buttons[2] || +(button[2] === -1) || +(touchCount > 1);
         // auto-move cancellation and requestFirstPerson events (driven by keyboard axes)
         if (isWalk && (this._axis.x !== 0 || this._axis.z !== 0)) {
@@ -107457,7 +107564,7 @@ class KeyboardMouseDevice {
         keyMove.normalize();
         const shiftMul = isWalk ? 2 : 4;
         const ctrlMul = isWalk ? 0.5 : 0.25;
-        const speed = this.moveSpeed * (this._shift ? shiftMul : this._ctrl ? ctrlMul : 1);
+        const speed = this.moveSpeed * flyScale * (this._shift ? shiftMul : this._ctrl ? ctrlMul : 1);
         keyMove.mulScalar(speed);
         if (isFly) {
             flyKeyVelocity.copy(keyMove);
@@ -107465,7 +107572,7 @@ class KeyboardMouseDevice {
                 ? this.flyMoveAccelerationDamping
                 : this.flyMoveDecelerationDamping;
             this._flyKeyVelocity.lerp(this._flyKeyVelocity, flyKeyVelocity, damp(damping, dt));
-            if (flyKeyVelocity.lengthSq() === 0 && this._flyKeyVelocity.lengthSq() < 1e-4) {
+            if (flyKeyVelocity.lengthSq() === 0 && this._flyKeyVelocity.lengthSq() < 1e-4 * flyScale * flyScale) {
                 this._flyKeyVelocity.set(0, 0, 0);
             }
             keyMove.copy(this._flyKeyVelocity);
@@ -107482,7 +107589,7 @@ class KeyboardMouseDevice {
         screenToWorld(cameraComponent, mouse[0], mouse[1], distance, panMove);
         v.add(panMove.mulScalar(pan));
         wheelMove.set(0, 0, -wheel[0]);
-        v.add(wheelMove.mulScalar(this.wheelSpeed * DISPLACEMENT_SCALE));
+        v.add(wheelMove.mulScalar(this.wheelSpeed * flyScale * DISPLACEMENT_SCALE));
         deltas.move.append([v.x, v.y, flipZForOrbit(mode, v.z)]);
         // rotate (mouse-drag, masked when in pan mode)
         v.set(0, 0, 0);
@@ -107509,6 +107616,14 @@ class TouchDevice {
     _tapTouches = 0;
     _tapMaxTouches = 0;
     _tapDelta = 0;
+    /**
+     * True from the moment a gesture has two or more fingers down until every finger is
+     * lifted. Fingers rarely leave the glass together, so the end of a two-finger pan or pinch
+     * passes through a moment with one finger still down and moving; without the latch that
+     * finger turned the view (fly) or orbited (orbit) on its way off, and the camera did not
+     * come back when the gesture was reversed.
+     */
+    _multiTouchGesture = false;
     /** True for one frame after a tap is detected during gaming controls. */
     _tapJump = false;
     get touchCount() {
@@ -107524,7 +107639,7 @@ class TouchDevice {
     }
     update(ctx, frame) {
         const { touch, pinch, count } = this._source.read();
-        const { isFly, isWalk, isFirstPerson, isOrbit, gamingControls, distance, cameraComponent } = ctx;
+        const { isFly, isWalk, isFirstPerson, isOrbit, gamingControls, distance, motionScale, cameraComponent } = ctx;
         // running touch count
         this._touchCount += count[0];
         // tap detection for click/tap target and focus modes
@@ -107577,6 +107692,11 @@ class TouchDevice {
         const orbit = isOrbit ? 1 : 0;
         const fly = isFirstPerson ? 1 : 0;
         const double = this._touchCount > 1 ? 1 : 0;
+        if (double) {
+            this._multiTouchGesture = true;
+        }
+        // single-finger look/orbit only for a gesture that has been single-finger throughout
+        const single = !double && !this._multiTouchGesture ? 1 : 0;
         const orbitFactor = isFirstPerson ? cameraComponent.fov / 120 : 1;
         const dragInvert = isFirstPerson && !gamingControls ? -1 : 1;
         // First-person modes (fly and walk) opt into the direct two-finger
@@ -107600,7 +107720,8 @@ class TouchDevice {
         // +z as "forward", so spreading (pinch[0] < 0) should move forward —
         // flip the sign there.
         pinchMoveTmp.set(0, 0, (orbit - directFirstPerson) * pinch[0]);
-        v.add(pinchMoveTmp.mulScalar(double * this.pinchSpeed * DISPLACEMENT_SCALE));
+        // fly translation is in scene units; orbit zoom is relative to the orbit distance
+        v.add(pinchMoveTmp.mulScalar(double * this.pinchSpeed * (isFly ? motionScale : 1) * DISPLACEMENT_SCALE));
         // tap-to-jump in walk + gaming controls
         if (isWalk && this._tapJump) {
             v.y = 1;
@@ -107609,13 +107730,16 @@ class TouchDevice {
         deltas.move.append([v.x, v.y, v.z]);
         // rotate
         v.set(0, 0, 0);
-        // single-touch orbit rotate (masked when there are 2+ touches)
+        // single-touch orbit rotate (masked during and after a multi-touch gesture)
         orbitRotate.set(touch[0], touch[1], 0);
-        v.add(orbitRotate.mulScalar(orbit * (1 - double) * this.orbitSpeed * this.touchRotateSensitivity * DISPLACEMENT_SCALE));
+        v.add(orbitRotate.mulScalar(orbit * single * this.orbitSpeed * this.touchRotateSensitivity * DISPLACEMENT_SCALE));
         // single-touch fly look (inverted in non-gaming first-person)
         flyRotate.set(touch[0] * dragInvert, touch[1] * dragInvert, 0);
-        v.add(flyRotate.mulScalar(fly * (1 - double) * this.orbitSpeed * orbitFactor * this.touchRotateSensitivity * DISPLACEMENT_SCALE));
+        v.add(flyRotate.mulScalar(fly * single * this.orbitSpeed * orbitFactor * this.touchRotateSensitivity * DISPLACEMENT_SCALE));
         deltas.rotate.append([v.x, v.y, v.z]);
+        if (this._touchCount === 0) {
+            this._multiTouchGesture = false;
+        }
     }
 }
 
@@ -107741,7 +107865,7 @@ class TrackpadDevice {
         this._zoom = 0;
     }
     update(ctx, frame) {
-        const { isOrbit, isFirstPerson, distance, cameraComponent } = ctx;
+        const { isOrbit, isFly, isFirstPerson, distance, motionScale, cameraComponent } = ctx;
         const orbitFactor = isFirstPerson ? cameraComponent.fov / 120 : 1;
         const { deltas } = frame;
         if (isOrbit) {
@@ -107771,7 +107895,11 @@ class TrackpadDevice {
             // synthetic-Ctrl pinch → forward/back along z (same sign as the
             // bare-wheel path in KeyboardMouseDevice, so pinch and scroll
             // produce identical motion in fly/walk modes)
-            const moveZ = -this._zoom * this.wheelSpeed * this.trackpadZoomSensitivity * DISPLACEMENT_SCALE;
+            const moveZ = -this._zoom *
+                this.wheelSpeed *
+                (isFly ? motionScale : 1) *
+                this.trackpadZoomSensitivity *
+                DISPLACEMENT_SCALE;
             deltas.move.append([0, 0, moveZ]);
         }
         this._orbit[0] = this._orbit[1] = 0;
@@ -107788,6 +107916,8 @@ class TrackpadDevice {
  */
 class InputController {
     moveSpeed = 4;
+    /** Fly-mode translation scale for the loaded scene (see `cameras/motion-scale.ts`). */
+    motionScale = 1;
     frame = new InputFrame({
         move: [0, 0, 0],
         rotate: [0, 0, 0]
@@ -107874,6 +108004,10 @@ class InputController {
         this._keyboardMouse.detach();
         this._trackpad.detach();
     }
+    /**
+     * @param dt - Frame time in seconds.
+     * @param distance - Depth for screen-to-world drag conversion (see `UpdateContext`).
+     */
     update(dt, distance) {
         const { state } = this._global;
         const cameraComponent = this._global.camera.camera;
@@ -107884,6 +108018,7 @@ class InputController {
         const ctx = {
             dt,
             distance,
+            motionScale: this.motionScale,
             cameraComponent,
             mode: state.cameraMode,
             isOrbit,
@@ -107904,7 +108039,7 @@ class InputController {
         this._gamepad.update(ctx, this.frame);
         if (isFirstPerson && (this._moveInput[0] !== 0 || this._moveInput[1] !== 0)) {
             this._global.events.fire('navigateCancel');
-            const speed = this.moveSpeed * dt;
+            const speed = this.moveSpeed * (isFly ? this.motionScale : 1) * dt;
             this.frame.deltas.move.append([this._moveInput[0] * speed, 0, this._moveInput[1] * speed]);
         }
     }
@@ -109472,6 +109607,11 @@ class VoxelDebugOverlay {
 // String.replace wrapper that warns when the source substring is missing, so
 // shader chunk patches against the engine fail loudly instead of silently
 // producing the original chunk.
+// Fly-mode drags never convert at less than this share of the viewing distance, so a drag
+// still moves the camera when the subject is beside or behind it.
+const MIN_DRAG_DEPTH_FRACTION = 0.25;
+const dragSubject = new Vec3();
+const dragForward = new Vec3();
 const patchChunk = (source, search, replacement, name) => {
     if (!source.includes(search)) {
         console.warn(`patchChunk: substring not found in '${name}', shader chunk patch may be out of sync with the engine.`);
@@ -109608,6 +109748,11 @@ class Viewer {
     contentDelta = new Quat();
     contentOffset = new Vec3();
     contentPivot = new Vec3();
+    // the subject's centre at load, before any orientation step; the content transform
+    // (contentDelta, contentOffset) carries it to where it is now
+    subjectCenter = new Vec3();
+    // how far the scene is meant to be viewed from (see cameras/motion-scale.ts)
+    viewDistance = 1;
     contentBase = null;
     contentSequence = null;
     disposers = [];
@@ -109746,7 +109891,7 @@ class Viewer {
             }
             if (this.inputController && this.cameraManager) {
                 // update inputs
-                this.inputController.update(deltaTime, this.cameraManager.camera.distance);
+                this.inputController.update(deltaTime, this.dragDepth());
                 // update cameras
                 this.cameraManager.update(deltaTime, this.inputController.frame);
                 // apply to the camera entity
@@ -109915,6 +110060,7 @@ class Viewer {
             // carries one (an ftgs scene does), else the scene bound's centre
             const subjectCenter = sequence && 'subjectCenter' in sequence ? sequence.subjectCenter : undefined;
             this.contentPivot.copy(subjectCenter ?? sceneBound.center);
+            this.subjectCenter.copy(this.contentPivot);
             if (sequence instanceof FtgsSequence) {
                 this.contentSequence = sequence;
             }
@@ -109969,6 +110115,12 @@ class Viewer {
                 ];
             }
             this.cameraManager = new CameraManager(global, sceneBound, null, !sequence);
+            // fly mode moves in the scene's units: scale its speeds to how far the scene is
+            // viewed from, the start camera's distance to the subject
+            this.viewDistance = viewDistanceFor(this.cameraManager.camera.position, this.subjectCenter, sceneBound);
+            const motionScale = motionScaleFor(this.viewDistance);
+            this.inputController.motionScale = motionScale;
+            this.cameraManager.setMotionScale(motionScale);
             applyCamera(this.cameraManager.camera);
             // the vr flag's prompt (ui/vr-prompt.ts) can start a session from here on, where
             // startXR waits for the scene to finish loading: the camera is where the session
@@ -110192,6 +110344,25 @@ class Viewer {
             this.sequence.seek(this.sequence.time);
         }
         app.renderNextFrame = true;
+    }
+    /**
+     * The depth at which a screen-space drag (mouse pan, two-finger drag, Shift+scroll)
+     * becomes camera movement. Orbit and walk use the camera's distance. Fly uses the
+     * subject's depth along the view, so the subject follows the fingers one to one and the
+     * same drag reversed brings it back. Fly used to inherit whatever orbit distance was last
+     * set, so one drag could carry the camera any distance at all after a mode switch.
+     *
+     * @returns The drag depth in world units.
+     */
+    dragDepth() {
+        const camera = this.cameraManager.camera;
+        if (this.global.state.cameraMode !== 'fly') {
+            return camera.distance;
+        }
+        this.contentDelta.transformVector(this.subjectCenter, dragSubject).add(this.contentOffset);
+        setCameraForward(camera.angles, dragForward);
+        const depth = dragSubject.sub(camera.position).dot(dragForward);
+        return Math.max(depth, this.viewDistance * MIN_DRAG_DEPTH_FRACTION);
     }
     rotateContent(axis, degrees) {
         this.requireLoaded('rotateContent');
